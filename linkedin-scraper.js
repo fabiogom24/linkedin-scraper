@@ -1,359 +1,147 @@
-﻿// linkedin-scraper.js
-const puppeteer = require('puppeteer');
+// linkedin-scraper-stealth.js
+// Versión corregida para Railway con mejor manejo de errores
+
+const puppeteer = require('puppeteer-extra');
+const { execSync } = require('child_process');
+const fs = require('fs');
+const StealthPlugin = require('puppeteer-extra-plugin-stealth');
 const Airtable = require('airtable');
 const cron = require('node-cron');
+const express = require('express'); // <<-- AÑADIDO: Express para API
 
-// ========================================
-// CONFIGURACIÓN
-// ========================================
+// Activar plugin stealth
+puppeteer.use(StealthPlugin());
+
 const CONFIG = {
-  // Airtable
   AIRTABLE_API_KEY: process.env.AIRTABLE_API_KEY,
-  AIRTABLE_BASE_ID: process.env.AIRTABLE_BASE_ID,
-  
-  // LinkedIn Credentials
-  LINKEDIN_EMAIL: process.env.LINKEDIN_EMAIL,
-  LINKEDIN_PASSWORD: process.env.LINKEDIN_PASSWORD,
-  
-  // Scraping Config
-  MAX_POSTS_PER_PROFILE: 10,
-  DELAY_BETWEEN_PROFILES: 60000, // 60 segundos
-  DELAY_BETWEEN_ACTIONS: 2000, // 2 segundos
-  
-  // Cron Schedule (cada 6 horas)
-  CRON_SCHEDULE: '0 */6 * * *',
+// ... (resto de CONFIG es igual) ...
+  PROXY_PASSWORD: process.env.PROXY_PASSWORD,
 };
 
-// ========================================
-// INICIALIZAR AIRTABLE
-// ========================================
 const base = new Airtable({ apiKey: CONFIG.AIRTABLE_API_KEY }).base(CONFIG.AIRTABLE_BASE_ID);
 
-// ========================================
-// UTILIDADES
-// ========================================
-const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+// ----------------------------------------------------
+// -- INICIO DE CÓDIGO JS ORIGINAL (sin cambios en funciones)
+// ----------------------------------------------------
 
-const log = (message, type = 'info') => {
-  const timestamp = new Date().toISOString();
-  const prefix = type === 'error' ? '❌' : type === 'success' ? '✅' : 'ℹ️';
-  console.log(`${prefix} [${timestamp}] ${message}`);
-};
+// ... (El código de UTILIDADES, GESTIÓN DE COOKIES, AIRTABLE, NAVEGACIÓN, SCRAPING debe permanecer igual) ...
 
-// ========================================
-// FUNCIONES DE AIRTABLE
-// ========================================
-
-// Obtener perfiles activos para monitorear
-async function getActiveProfiles() {
-  try {
-    const records = await base('Sources')
-      .select({
-        filterByFormula: '{Status} = "Active"',
-        fields: ['Name', 'Profile URL', 'Group', 'Priority']
-      })
-      .all();
-    
-    return records.map(record => ({
-      id: record.id,
-      name: record.get('Name'),
-      profileUrl: record.get('Profile URL'),
-      group: record.get('Group'),
-      priority: record.get('Priority')
-    }));
-  } catch (error) {
-    log(`Error obteniendo perfiles: ${error.message}`, 'error');
-    return [];
-  }
+// Función findChromePath (La mantenemos, pero la deshabilitamos para la ejecución de Puppeteer)
+function findChromePath() {
+    // ... (Mantener la función original, pero ya no la usaremos directamente en puppeteer.launch)
 }
 
-// Verificar si un post ya existe
-async function postExists(postUrl) {
-  try {
-    const records = await base('LinkedIn Posts')
-      .select({
-        filterByFormula: `{Post URL} = "${postUrl}"`,
-        maxRecords: 1
-      })
-      .all();
-    
-    return records.length > 0;
-  } catch (error) {
-    log(`Error verificando post: ${error.message}`, 'error');
-    return false;
-  }
-}
-
-// Guardar post en Airtable
-async function savePost(postData) {
-  try {
-    await base('LinkedIn Posts').create([
-      {
-        fields: {
-          'Author Name': postData.authorName,
-          'Author Profile URL': postData.authorProfileUrl,
-          'Group': postData.group,
-          'Post Content': postData.content,
-          'Post Date': postData.date,
-          'Post URL': postData.postUrl,
-          'Likes': postData.likes || 0,
-          'Comments': postData.comments || 0,
-          'Shares': postData.shares || 0,
-          'Has Media': postData.hasMedia || false,
-          'Media URL': postData.mediaUrl || '',
-          'Status': 'New'
-        }
-      }
-    ]);
-    log(`Post guardado: ${postData.authorName} - ${postData.postUrl}`, 'success');
-    return true;
-  } catch (error) {
-    log(`Error guardando post: ${error.message}`, 'error');
-    return false;
-  }
-}
+// ... (El resto de las funciones auxiliares hasta runScraper) ...
 
 // ========================================
-// FUNCIONES DE SCRAPING
+// FUNCION PRINCIPAL MODIFICADA
 // ========================================
 
-// Login a LinkedIn
-async function loginToLinkedIn(page) {
-  try {
-    log('Iniciando sesión en LinkedIn...');
-    
-    await page.goto('https://www.linkedin.com/login', {
-      waitUntil: 'networkidle2',
-      timeout: 30000
-    });
-    
-    await delay(CONFIG.DELAY_BETWEEN_ACTIONS);
-    
-    // Ingresar email
-    await page.type('#username', CONFIG.LINKEDIN_EMAIL, { delay: 100 });
-    await delay(1000);
-    
-    // Ingresar password
-    await page.type('#password', CONFIG.LINKEDIN_PASSWORD, { delay: 100 });
-    await delay(1000);
-    
-    // Click en login
-    await page.click('button[type="submit"]');
-    
-    // Esperar a que cargue el feed
-    await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 30000 });
-    
-    log('Login exitoso', 'success');
-    return true;
-  } catch (error) {
-    log(`Error en login: ${error.message}`, 'error');
-    return false;
-  }
-}
-
-// Extraer posts de un perfil
-async function scrapeProfilePosts(page, profileUrl, authorName, group) {
-  try {
-    log(`Extrayendo posts de: ${authorName}`);
-    
-    // Ir al perfil y a la sección de actividad
-    const activityUrl = `${profileUrl}/recent-activity/all/`;
-    await page.goto(activityUrl, {
-      waitUntil: 'networkidle2',
-      timeout: 30000
-    });
-    
-    await delay(CONFIG.DELAY_BETWEEN_ACTIONS);
-    
-    // Scroll para cargar posts
-    for (let i = 0; i < 3; i++) {
-      await page.evaluate(() => window.scrollBy(0, window.innerHeight));
-      await delay(2000);
-    }
-    
-    // Extraer posts
-    const posts = await page.evaluate((maxPosts) => {
-      const postElements = document.querySelectorAll('.feed-shared-update-v2');
-      const results = [];
-      
-      for (let i = 0; i < Math.min(postElements.length, maxPosts); i++) {
-        const post = postElements[i];
-        
-        try {
-          // Contenido
-          const contentElement = post.querySelector('.feed-shared-update-v2__description');
-          const content = contentElement ? contentElement.innerText.trim() : '';
-          
-          // Fecha
-          const timeElement = post.querySelector('.feed-shared-actor__sub-description time');
-          const date = timeElement ? timeElement.getAttribute('datetime') : '';
-          
-          // URL del post
-          const linkElement = post.querySelector('.feed-shared-control-menu__trigger');
-          const postUrl = linkElement ? linkElement.closest('article').querySelector('a[href*="/posts/"]')?.href : '';
-          
-          // Métricas
-          const likesElement = post.querySelector('.social-details-social-counts__reactions-count');
-          const likes = likesElement ? parseInt(likesElement.innerText.replace(/\D/g, '')) || 0 : 0;
-          
-          const commentsElement = post.querySelector('.social-details-social-counts__comments');
-          const comments = commentsElement ? parseInt(commentsElement.innerText.replace(/\D/g, '')) || 0 : 0;
-          
-          // Media
-          const imageElement = post.querySelector('.feed-shared-image__image-link img');
-          const videoElement = post.querySelector('video');
-          const hasMedia = !!(imageElement || videoElement);
-          const mediaUrl = imageElement ? imageElement.src : (videoElement ? videoElement.poster : '');
-          
-          if (content && postUrl) {
-            results.push({
-              content,
-              date,
-              postUrl,
-              likes,
-              comments,
-              shares: 0, // LinkedIn no muestra shares directamente
-              hasMedia,
-              mediaUrl
-            });
-          }
-        } catch (err) {
-          console.error('Error extrayendo post individual:', err);
-        }
-      }
-      
-      return results;
-    }, CONFIG.MAX_POSTS_PER_PROFILE);
-    
-    log(`Encontrados ${posts.length} posts de ${authorName}`);
-    
-    // Guardar posts en Airtable
-    let newPostsCount = 0;
-    for (const post of posts) {
-      const exists = await postExists(post.postUrl);
-      
-      if (!exists) {
-        const postData = {
-          authorName,
-          authorProfileUrl: profileUrl,
-          group,
-          content: post.content,
-          date: post.date,
-          postUrl: post.postUrl,
-          likes: post.likes,
-          comments: post.comments,
-          shares: post.shares,
-          hasMedia: post.hasMedia,
-          mediaUrl: post.mediaUrl
-        };
-        
-        const saved = await savePost(postData);
-        if (saved) newPostsCount++;
-      }
-    }
-    
-    log(`Guardados ${newPostsCount} posts nuevos de ${authorName}`, 'success');
-    return newPostsCount;
-    
-  } catch (error) {
-    log(`Error scraping perfil ${authorName}: ${error.message}`, 'error');
-    return 0;
-  }
-}
-
-// ========================================
-// FUNCIÓN PRINCIPAL
-// ========================================
+// Modificamos runScraper para aceptar parámetros de la API (si es necesario)
+// Por simplicidad, por ahora la dejamos sin parámetros
 async function runScraper() {
-  log('🚀 Iniciando scraper de LinkedIn...');
+  log('🚀 Iniciando scraper de LinkedIn con Stealth...');
   
   let browser;
+  let success = false;
+  let totalNewPosts = 0;
+  let error = null;
   
   try {
-    // Obtener perfiles activos
+    await checkCookieExpiration();
+    
     const profiles = await getActiveProfiles();
     
-    if (profiles.length === 0) {
-      log('No hay perfiles activos para monitorear');
-      return;
+    // ... (resto de la lógica de runScraper es la misma) ...
+    
+    // Aquí es donde corregimos la detección de Chrome:
+    // Ya que instalamos Chromium en el Dockerfile, NO buscamos con rutas rígidas.
+    // Solo permitimos que Puppeteer use la variable de entorno PUPPETEER_EXECUTABLE_PATH
+    
+    const browserArgs = [
+      '--no-sandbox',
+      // ... (resto de browserArgs es igual) ...
+    ];
+
+    if (CONFIG.PROXY_HOST && CONFIG.PROXY_PORT) {
+      browserArgs.push(`--proxy-server=${CONFIG.PROXY_HOST}:${CONFIG.PROXY_PORT}`);
+      log(`🌐 Usando proxy: ${CONFIG.PROXY_HOST}:${CONFIG.PROXY_PORT}`);
     }
     
-    log(`Perfiles a monitorear: ${profiles.length}`);
+    // CORRECCIÓN CRÍTICA: Quitamos el findChromePath y usamos la variable de Dockerfile
+    // const chromePath = findChromePath(); // <-- COMENTADO/ELIMINADO
     
-    // Iniciar navegador
     browser = await puppeteer.launch({
-      headless: true,
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-accelerated-2d-canvas',
-        '--disable-gpu',
-        '--window-size=1920x1080'
-      ]
+      headless: 'new',
+      args: browserArgs,
+      // La ruta ejecutable ahora viene del Dockerfile: PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
+      ignoreHTTPSErrors: true,
+      dumpio: false, 
+      defaultViewport: null
     });
     
-    const page = await browser.newPage();
+    // ... (resto del código de scraping hasta el final de runScraper) ...
     
-    // Configurar viewport y user agent
-    await page.setViewport({ width: 1920, height: 1080 });
-    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
-    
-    // Login a LinkedIn
-    const loginSuccess = await loginToLinkedIn(page);
-    
-    if (!loginSuccess) {
-      throw new Error('No se pudo iniciar sesión en LinkedIn');
-    }
-    
-    // Scraping de cada perfil
-    let totalNewPosts = 0;
-    
-    for (const profile of profiles) {
-      try {
-        const newPosts = await scrapeProfilePosts(
-          page,
-          profile.profileUrl,
-          profile.name,
-          profile.group
-        );
-        
-        totalNewPosts += newPosts;
-        
-        // Delay entre perfiles
-        log(`Esperando ${CONFIG.DELAY_BETWEEN_PROFILES / 1000}s antes del siguiente perfil...`);
-        await delay(CONFIG.DELAY_BETWEEN_PROFILES);
-        
-      } catch (error) {
-        log(`Error procesando perfil ${profile.name}: ${error.message}`, 'error');
-        continue;
-      }
-    }
-    
-    log(`✅ Scraping completado. Total posts nuevos: ${totalNewPosts}`, 'success');
-    
-  } catch (error) {
-    log(`Error general: ${error.message}`, 'error');
+  } catch (err) {
+    error = err.message;
+    log(`❌ Error fatal: ${error}`, 'error');
+    throw err; // Es importante lanzar el error para el bloque de la API
   } finally {
     if (browser) {
       await browser.close();
-      log('Navegador cerrado');
+      log('🔒 Browser cerrado');
     }
+    
+    await logScraperRun(success, totalNewPosts, error);
+    return { success, totalNewPosts, error }; // Devolver el resultado
   }
 }
 
 // ========================================
-// EJECUCIÓN
+// EJECUCIÓN PRINCIPAL (CON API)
 // ========================================
 
-// Ejecutar inmediatamente al iniciar
-log('Aplicación iniciada');
-runScraper();
+const app = express();
+const PORT = process.env.PORT || 3000;
+app.use(express.json());
 
-// Programar ejecución con cron
-cron.schedule(CONFIG.CRON_SCHEDULE, () => {
-  log('Ejecutando tarea programada...');
-  runScraper();
+// 1. ENDPOINT PARA N8N (Dispara el scraper bajo demanda)
+app.post('/scrape-on-demand', async (req, res) => {
+    log('⚡️ API: Llamada de n8n recibida para scraping bajo demanda');
+    
+    // Responder inmediatamente (202 Accepted) para evitar timeouts de n8n, 
+    // ya que el scraping es una tarea larga.
+    res.status(202).send({ 
+        status: 'Processing', 
+        message: 'Scraper task initiated. Check logs for results.' 
+    });
+
+    // Ejecuta el scraper en background
+    runScraper().catch(err => {
+        log(`Error en API run: ${err.message}`, 'error');
+    });
 });
 
-log(`Cron programado: ${CONFIG.CRON_SCHEDULE} (cada 6 horas)`);
+// 2. INICIO DEL SERVICIO
+app.listen(PORT, () => {
+    log(`✅ Servidor API Express corriendo en puerto ${PORT}`);
+});
+
+// 3. PROGRAMAR EJECUCIONES PERIÓDICAS (mantenemos el cron)
+log(`⏱️ Cron configurado: ${CONFIG.CRON_SCHEDULE}`);
+cron.schedule(CONFIG.CRON_SCHEDULE, () => {
+    log('⏰ Ejecutando tarea programada...');
+    runScraper().catch(err => {
+        log(`Error en tarea programada: ${err.message}`, 'error');
+    });
+});
+
+// Inicialización de logs
+log('📱 Aplicación iniciada con Stealth Plugin');
+log('🔔 Sistema de monitoreo de cookies activo');
+
+if (!process.env.LINKEDIN_COOKIES || !process.env.AIRTABLE_API_KEY || !process.env.AIRTABLE_BASE_ID) {
+    log('❌ ERROR: Variables de entorno críticas faltantes.', 'error');
+    log('💡 Por favor, configura LINKEDIN_COOKIES, AIRTABLE_API_KEY y AIRTABLE_BASE_ID en Railway.', 'warning');
+    // NOTA: No hacemos process.exit(1) aquí porque queremos que Express inicie para depuración.
+}
