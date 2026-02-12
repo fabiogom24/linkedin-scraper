@@ -1,17 +1,18 @@
-﻿{
-  "name": "linkedin-scraper",
-  "version": "1.0.0",
-  "description": "LinkedIn profile posts scraper",
-  "main": "linkedin-scraper.js",
+{
+  "name": "linkedin-scraper-apify",
+  "version": "2.0.0",
+  "description": "LinkedIn scraper using Apify Actor (Bridge to Airtable)",
+  "main": "apify-bridge.js",
   "scripts": {
-    "start": "node linkedin-scraper.js"
+    "start": "node apify-bridge.js",
+    "test": "node -e \"console.log('ok')\""
   },
   "dependencies": {
-    "puppeteer": "^21.6.1",
     "airtable": "^0.12.2",
-    "node-cron": "^3.0.3"
+    "axios": "^1.7.0"
   },
   "engines": {
     "node": ">=18.0.0"
-  }
+  },
+  "license": "MIT"
 }
